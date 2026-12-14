@@ -6,17 +6,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: unzip -q ./*.zip
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - name: Unzip the newest project zip
+        run: |
+          zip="$(ls ./*.zip | sort -V | tail -n 1)"
+          echo "Using $zip"
+          unzip -q "$zip"
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v6
         with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-      - run: cd apk-project && gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
+          gradle-version: '8.14.3'
+          cache-provider: basic
+      - name: Build debug APK (fixed key, ever-increasing versionCode)
+        run: cd apk-project && gradle assembleDebug --no-daemon -PjrVersionCode=$(( $(date +%s) / 60 ))
+      - uses: actions/upload-artifact@v7
         with:
           name: jungle-run-apk
           path: apk-project/app/build/outputs/apk/debug/app-debug.apk
