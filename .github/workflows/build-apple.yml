@@ -1,0 +1,316 @@
+name: Build macOS and iOS packages
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  # Cheap Linux job: unzips the newest project zip and generates the Apple wrapper
+  # (SwiftUI + WKWebView around the same index.html the Android app bundles).
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unzip the newest project zip
+        run: |
+          zip="$(ls ./*.zip | sort -V | tail -n 1)"
+          echo "Using $zip"
+          unzip -q "$zip"
+      - name: Generate Xcode project sources
+        run: |
+          set -euo pipefail
+          GAME=apk-project/app/src/main/assets/index.html
+          ICON=apk-project/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          test -f "$GAME" || { echo "::error::$GAME not found in the zip"; exit 1; }
+          test -f "$ICON" || { echo "::error::$ICON not found in the zip"; exit 1; }
+
+          P=apple-project
+          mkdir -p $P/Shared $P/Resources $P/Config \
+                   $P/Assets-iOS.xcassets/AppIcon.appiconset \
+                   $P/Assets-macOS.xcassets/AppIcon.appiconset
+          cp "$GAME" $P/Resources/index.html
+
+          # ---------- XcodeGen spec ----------
+          cat > $P/project.yml <<'EOF'
+          name: JungleRun
+          options:
+            bundleIdPrefix: com.tortoisehare
+            deploymentTarget:
+              iOS: "15.0"
+              macOS: "12.0"
+          settings:
+            base:
+              MARKETING_VERSION: "1.0"
+              CURRENT_PROJECT_VERSION: "1"
+              SWIFT_VERSION: "5.0"
+          targets:
+            JungleRun-iOS:
+              type: application
+              platform: iOS
+              sources: [Shared, Resources, Assets-iOS.xcassets]
+              settings:
+                base:
+                  PRODUCT_NAME: JungleRun
+                  PRODUCT_BUNDLE_IDENTIFIER: com.tortoisehare.junglerun
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+              info:
+                path: Config/Info-iOS.plist
+                properties:
+                  CFBundleDisplayName: "Jungle Run"
+                  UILaunchScreen: {}
+                  UIRequiresFullScreen: true
+                  UIStatusBarHidden: true
+                  ITSAppUsesNonExemptEncryption: false
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+                    - UIInterfaceOrientationPortraitUpsideDown
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+                  UISupportedInterfaceOrientations~ipad:
+                    - UIInterfaceOrientationPortrait
+                    - UIInterfaceOrientationPortraitUpsideDown
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+            JungleRun-macOS:
+              type: application
+              platform: macOS
+              sources: [Shared, Resources, Assets-macOS.xcassets]
+              settings:
+                base:
+                  PRODUCT_NAME: JungleRun
+                  PRODUCT_BUNDLE_IDENTIFIER: com.tortoisehare.junglerun
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+              info:
+                path: Config/Info-macOS.plist
+                properties:
+                  CFBundleDisplayName: "Jungle Run"
+                  LSApplicationCategoryType: public.app-category.games
+                  NSHighResolutionCapable: true
+                  NSPrincipalClass: NSApplication
+          EOF
+
+          # ---------- Swift app (shared by iOS and macOS) ----------
+          cat > $P/Shared/JungleRunApp.swift <<'EOF'
+          import SwiftUI
+          import WebKit
+
+          private let jungleGreen = (r: 16.0 / 255, g: 38.0 / 255, b: 26.0 / 255)
+
+          #if os(macOS)
+          final class AppDelegate: NSObject, NSApplicationDelegate {
+              func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+          }
+          #endif
+
+          @main
+          struct JungleRunApp: App {
+              #if os(macOS)
+              @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+              #endif
+
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+
+          struct ContentView: View {
+              var body: some View {
+                  ZStack {
+                      Color(red: jungleGreen.r, green: jungleGreen.g, blue: jungleGreen.b)
+                          .ignoresSafeArea()
+                      GameWebView()
+                          .ignoresSafeArea()
+                  }
+                  #if os(iOS)
+                  .statusBarHidden(true)
+                  .onAppear { UIApplication.shared.isIdleTimerDisabled = true }  // keep screen on, like the Android build
+                  #else
+                  .frame(minWidth: 800, minHeight: 500)
+                  #endif
+              }
+          }
+
+          #if os(iOS)
+          typealias PlatformRepresentable = UIViewRepresentable
+          #else
+          typealias PlatformRepresentable = NSViewRepresentable
+          #endif
+
+          /// Loads the bundled game (index.html) from app resources.
+          struct GameWebView: PlatformRepresentable {
+              private func makeWebView() -> WKWebView {
+                  let config = WKWebViewConfiguration()
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  #if os(iOS)
+                  config.allowsInlineMediaPlayback = true
+                  #endif
+
+                  let web = WKWebView(frame: .zero, configuration: config)
+                  #if os(iOS)
+                  let bg = UIColor(red: jungleGreen.r, green: jungleGreen.g, blue: jungleGreen.b, alpha: 1)
+                  web.isOpaque = false
+                  web.backgroundColor = bg
+                  web.scrollView.backgroundColor = bg
+                  web.scrollView.bounces = false
+                  web.scrollView.contentInsetAdjustmentBehavior = .never
+                  #else
+                  web.setValue(false, forKey: "drawsBackground")
+                  #endif
+
+                  if let url = Bundle.main.url(forResource: "index", withExtension: "html") {
+                      web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+                  }
+                  return web
+              }
+
+              #if os(iOS)
+              func makeUIView(context: Context) -> WKWebView { makeWebView() }
+              func updateUIView(_ view: WKWebView, context: Context) {}
+              #else
+              func makeNSView(context: Context) -> WKWebView { makeWebView() }
+              func updateNSView(_ view: WKWebView, context: Context) {}
+              #endif
+          }
+          EOF
+
+          # ---------- App icons (built from the Android launcher icon) ----------
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet pillow
+          /tmp/venv/bin/python - "$ICON" $P <<'PY'
+          import json, sys
+          from PIL import Image, ImageDraw
+          src, root = sys.argv[1], sys.argv[2]
+          big = Image.open(src).convert("RGB").resize((1024, 1024), Image.LANCZOS)
+          meta = {"info": {"author": "xcode", "version": 1}}
+
+          # iOS: single 1024 opaque icon
+          d = f"{root}/Assets-iOS.xcassets"
+          json.dump(meta, open(f"{d}/Contents.json", "w"))
+          big.save(f"{d}/AppIcon.appiconset/icon-1024.png")
+          json.dump({"images": [{"filename": "icon-1024.png", "idiom": "universal",
+                                 "platform": "ios", "size": "1024x1024"}], **meta},
+                    open(f"{d}/AppIcon.appiconset/Contents.json", "w"))
+
+          # macOS: rounded square with margin, full size set
+          inner = big.resize((824, 824), Image.LANCZOS).convert("RGBA")
+          mask = Image.new("L", (1648, 1648), 0)
+          ImageDraw.Draw(mask).rounded_rectangle((0, 0, 1647, 1647), radius=370, fill=255)
+          mask = mask.resize((824, 824), Image.LANCZOS)
+          canvas = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+          canvas.paste(inner, (100, 100), mask)
+          d = f"{root}/Assets-macOS.xcassets"
+          json.dump(meta, open(f"{d}/Contents.json", "w"))
+          images = []
+          for pt in (16, 32, 128, 256, 512):
+              for scale in (1, 2):
+                  name = f"icon_{pt}@{scale}x.png"
+                  canvas.resize((pt * scale, pt * scale), Image.LANCZOS).save(f"{d}/AppIcon.appiconset/{name}")
+                  images.append({"filename": name, "idiom": "mac", "scale": f"{scale}x", "size": f"{pt}x{pt}"})
+          json.dump({"images": images, **meta}, open(f"{d}/AppIcon.appiconset/Contents.json", "w"))
+          PY
+
+          find $P -type f | sort
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apple-project
+          path: apple-project
+          if-no-files-found: error
+
+  ios:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apple-project
+          path: apple-project
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build iOS (unsigned device build + simulator build)
+        working-directory: apple-project
+        run: |
+          set -euo pipefail
+          BUILD=$(( $(date +%s) / 60 ))   # ever-increasing build number, same idea as the Android versionCode
+          mkdir -p Config
+          xcodegen generate
+
+          # Device build, not code-signed -> packaged as an .ipa for sideloading
+          xcodebuild -project JungleRun.xcodeproj -scheme JungleRun-iOS \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=$BUILD build
+          mkdir -p out/Payload
+          cp -R build/device/Build/Products/Release-iphoneos/JungleRun.app out/Payload/
+          (cd out && zip -qry JungleRun-unsigned.ipa Payload && rm -rf Payload)
+
+          # Simulator build, for testing on a Mac without any signing
+          xcodebuild -project JungleRun.xcodeproj -scheme JungleRun-iOS \
+            -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/sim CODE_SIGNING_ALLOWED=NO \
+            CURRENT_PROJECT_VERSION=$BUILD build
+          ditto -c -k --keepParent build/sim/Build/Products/Release-iphonesimulator/JungleRun.app out/JungleRun-iOS-simulator.zip
+          ls -lh out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jungle-run-ios-ipa
+          path: apple-project/out/JungleRun-unsigned.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jungle-run-ios-simulator
+          path: apple-project/out/JungleRun-iOS-simulator.zip
+
+  macos:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apple-project
+          path: apple-project
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build macOS app (universal, ad-hoc signed) and package .zip + .dmg
+        working-directory: apple-project
+        run: |
+          set -euo pipefail
+          BUILD=$(( $(date +%s) / 60 ))
+          mkdir -p Config
+          xcodegen generate
+          xcodebuild -project JungleRun.xcodeproj -scheme JungleRun-macOS \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath build ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=YES CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM="" \
+            CURRENT_PROJECT_VERSION=$BUILD build
+          APP=build/Build/Products/Release/JungleRun.app
+          lipo -archs "$APP/Contents/MacOS/JungleRun"
+          codesign --verify --verbose=2 "$APP"
+
+          mkdir -p out dmgroot
+          ditto -c -k --keepParent "$APP" out/JungleRun-macOS.zip
+          cp -R "$APP" dmgroot/
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Jungle Run" -srcfolder dmgroot -ov -format UDZO out/JungleRun-macOS.dmg
+          ls -lh out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jungle-run-macos-dmg
+          path: apple-project/out/JungleRun-macOS.dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jungle-run-macos-zip
+          path: apple-project/out/JungleRun-macOS.zip
+      - name: Install notes
+        run: |
+          {
+            echo "### Installing the unsigned macOS app"
+            echo "The app is ad-hoc signed, not notarized. After copying it to Applications, either right-click > Open the first time, or run:"
+            echo '```'
+            echo 'xattr -cr /Applications/JungleRun.app'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
